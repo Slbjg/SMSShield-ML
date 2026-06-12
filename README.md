@@ -136,7 +136,7 @@ git clone https://github.com/S1bjg/SMSShield-ML.git
 
 ### Репозиторий
 
-[https://github.com/Slbjg/SMSTestSender-ML/tree/main]()
+[https://github.com/Slbjg/SMSTestSender-ML]()
 
 ### Возможности тестового приложения
 
