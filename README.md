@@ -153,7 +153,7 @@ git clone https://github.com/S1bjg/SMSShield-ML.git
 ### Установка тестового приложения
 
 ```bash
-git clone 
+git clone https://github.com/Slbjg/SMSTestSender-ML/tree/main
 ```
 
 ### Использование
