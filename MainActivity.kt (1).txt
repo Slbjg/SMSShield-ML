@@ -1,0 +1,477 @@
+package com.example.smsshieldmllr4
+
+import android.app.Activity
+import android.app.Notification
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.view.Gravity
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+private const val PREFS = "sms_shield_ml_prefs"
+private const val JOURNAL = "journal"
+private const val LAST_RECORD = "last_record"
+private const val LAST_RAW = "last_raw"
+private const val LAST_TIME = "last_time"
+private const val MODEL_FILE = "sms_spam_model.tflite"
+private const val FIELD_SEPARATOR = "\u001F"
+private const val RECORD_SEPARATOR = "\u001E"
+
+private val labels = listOf("Обычное", "Банк / код", "Спам", "Фишинг", "Опасное")
+
+class MainActivity : Activity() {
+    private lateinit var statusText: TextView
+    private lateinit var latestContainer: LinearLayout
+    private lateinit var journalContainer: LinearLayout
+    private val classifier by lazy { SmsMlClassifier(this) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.rgb(6, 42, 54)
+        window.navigationBarColor = Color.rgb(6, 42, 54)
+        buildUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshUi()
+    }
+
+    private fun buildUi() {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(241, 247, 248))
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(26))
+        }
+        scroll.addView(root)
+
+        val accessCard = card().apply {
+            statusText = text("Проверка доступа...", 17, true, Color.rgb(83, 108, 119))
+            addView(statusText, fullWidth())
+            addView(text("Приложение автоматически читает входящие уведомления и отправляет текст в локальную ML-модель.", 14, false, Color.rgb(83, 108, 119)), fullWidth().top(8))
+            addView(primaryButton("Открыть доступ к уведомлениям") {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }, fullWidth().top(16))
+        }
+        root.addView(accessCard, fullWidth().bottom(14))
+
+        val latestCard = card().apply {
+            addView(text("Последняя обработка", 24, true, Color.rgb(7, 35, 48)))
+            latestContainer = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            addView(latestContainer, fullWidth().top(12))
+            val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(secondaryButton("Обновить") { refreshUi() }, LinearLayout.LayoutParams(0, dp(58), 1f).apply { rightMargin = dp(8) })
+            row.addView(secondaryButton("Очистить") { clearJournal() }, LinearLayout.LayoutParams(0, dp(58), 1f).apply { leftMargin = dp(8) })
+            addView(row, fullWidth().top(16))
+        }
+        root.addView(latestCard, fullWidth().bottom(14))
+
+        val journalCard = card().apply {
+            addView(text("Журнал уведомлений", 24, true, Color.rgb(7, 35, 48)))
+            journalContainer = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            addView(journalContainer, fullWidth().top(12))
+        }
+        root.addView(journalCard, fullWidth())
+
+        setContentView(scroll)
+    }
+
+    private fun refreshUi() {
+        val access = notificationAccessEnabled()
+        val modelReady = classifier.ready()
+        statusText.text = when {
+            access && modelReady -> "Доступ включён · ML-анализ активен"
+            access && !modelReady -> "Доступ включён · модель не загрузилась"
+            else -> "Доступ к уведомлениям не включён"
+        }
+        statusText.setTextColor(if (access && modelReady) Color.rgb(10, 120, 86) else Color.rgb(160, 72, 55))
+
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        latestContainer.removeAllViews()
+        val last = prefs.getString(LAST_RECORD, "") ?: ""
+        val lastRecord = parseRecord(last)
+        if (lastRecord == null) {
+            latestContainer.addView(text("Пока уведомлений нет. Отправьте уведомление из тестового приложения.", 15, false, Color.rgb(83, 108, 119)))
+        } else {
+            latestContainer.addView(recordView(lastRecord, isLatest = true), fullWidth())
+        }
+
+        journalContainer.removeAllViews()
+        val journal = prefs.getString(JOURNAL, "") ?: ""
+        val records = journal.split(RECORD_SEPARATOR).mapNotNull { parseRecord(it) }.take(8)
+        if (records.isEmpty()) {
+            journalContainer.addView(text("Записей пока нет", 15, false, Color.rgb(83, 108, 119)))
+        } else {
+            records.forEach { record ->
+                journalContainer.addView(recordView(record, isLatest = false), fullWidth().bottom(10))
+            }
+        }
+    }
+
+    private fun recordView(record: NotificationRecord, isLatest: Boolean): LinearLayout {
+        val color = riskColor(record.risk)
+        val bg = riskBackground(record.risk)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), lighten(color))
+            }
+        }
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        left.addView(text(record.label, if (isLatest) 21 else 18, true, color))
+        left.addView(text(record.time, 13, false, Color.rgb(83, 108, 119)), fullWidth().top(3))
+        top.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val badge = TextView(this).apply {
+            text = "${record.risk}%"
+            textSize = if (isLatest) 28f else 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(color, if (isLatest) 24 else 20)
+            includeFontPadding = true
+        }
+        top.addView(badge, LinearLayout.LayoutParams(if (isLatest) dp(96) else dp(78), if (isLatest) dp(64) else dp(54)))
+        box.addView(top, fullWidth())
+
+        box.addView(text(record.message, 15, false, Color.rgb(7, 35, 48)), fullWidth().top(10))
+        box.addView(text("Решение: ${record.decision}", 14, true, Color.rgb(55, 80, 92)), fullWidth().top(8))
+        box.addView(text("Причины: ${record.reasons}", 14, false, Color.rgb(83, 108, 119)), fullWidth().top(5))
+        return box
+    }
+
+    private fun notificationAccessEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        return enabled.contains(packageName, ignoreCase = true)
+    }
+
+    private fun clearJournal() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(JOURNAL).remove(LAST_RECORD).remove(LAST_RAW).apply()
+        refreshUi()
+    }
+
+    private fun text(value: String, sp: Int, bold: Boolean, color: Int): TextView = TextView(this).apply {
+        text = value
+        textSize = sp.toFloat()
+        setTextColor(color)
+        typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        includeFontPadding = true
+        setLineSpacing(0f, 1.06f)
+    }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(22), dp(20), dp(22), dp(20))
+        background = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(28).toFloat()
+            setStroke(dp(1), Color.rgb(220, 232, 237))
+        }
+        elevation = dp(2).toFloat()
+    }
+
+    private fun primaryButton(label: String, action: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 16f
+        setTextColor(Color.WHITE)
+        typeface = Typeface.DEFAULT_BOLD
+        isAllCaps = false
+        background = rounded(Color.rgb(6, 42, 54), 18)
+        setOnClickListener { action() }
+    }
+
+    private fun secondaryButton(label: String, action: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 15f
+        setTextColor(Color.rgb(6, 42, 54))
+        typeface = Typeface.DEFAULT_BOLD
+        isAllCaps = false
+        background = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), Color.rgb(205, 220, 228))
+        }
+        setOnClickListener { action() }
+    }
+
+    private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun riskColor(risk: Int): Int = when {
+        risk < 20 -> Color.rgb(28, 142, 102)
+        risk < 50 -> Color.rgb(158, 112, 30)
+        risk < 75 -> Color.rgb(181, 82, 40)
+        else -> Color.rgb(120, 27, 49)
+    }
+
+    private fun riskBackground(risk: Int): Int = when {
+        risk < 20 -> Color.rgb(236, 250, 246)
+        risk < 50 -> Color.rgb(255, 249, 235)
+        risk < 75 -> Color.rgb(255, 243, 236)
+        else -> Color.rgb(255, 239, 243)
+    }
+
+    private fun lighten(color: Int): Int {
+        val r = min(255, Color.red(color) + 70)
+        val g = min(255, Color.green(color) + 70)
+        val b = min(255, Color.blue(color) + 70)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun encode(value: String): String = value.replace(FIELD_SEPARATOR, " ").replace(RECORD_SEPARATOR, " ").replace("\n", " ").trim()
+    private fun makeRecordString(record: NotificationRecord): String = listOf(record.time, record.packageName, record.message, record.label, record.risk.toString(), record.decision, record.reasons).joinToString(FIELD_SEPARATOR) { encode(it) }
+    private fun parseRecord(value: String): NotificationRecord? {
+        if (value.isBlank()) return null
+        val parts = value.split(FIELD_SEPARATOR)
+        if (parts.size < 7) return null
+        return NotificationRecord(parts[0], parts[1], parts[2], parts[3], parts[4].toIntOrNull() ?: 0, parts[5], parts.drop(6).joinToString(" "))
+    }
+
+    private fun fullWidth(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    private fun LinearLayout.LayoutParams.top(v: Int) = apply { topMargin = dp(v) }
+    private fun LinearLayout.LayoutParams.bottom(v: Int) = apply { bottomMargin = dp(v) }
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+}
+
+class SmsNotificationListener : NotificationListenerService() {
+    private val classifier by lazy { SmsMlClassifier(this) }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (sbn.packageName == packageName) return
+        val raw = extractNotificationText(sbn.notification)
+        if (raw.isBlank()) return
+
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val previous = prefs.getString(LAST_RAW, "") ?: ""
+        val previousTime = prefs.getLong(LAST_TIME, 0L)
+        val repeated = previous.take(28).isNotBlank() && raw.contains(previous.take(28), ignoreCase = true) && now - previousTime < 60_000
+
+        val result = classifier.classify(raw, sbn.packageName, repeated)
+        val time = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date(now))
+        val record = NotificationRecord(time, sbn.packageName, raw.take(240), result.label, result.risk, result.decision, result.reasons)
+        val recordString = makeRecordString(record)
+        val oldJournal = prefs.getString(JOURNAL, "") ?: ""
+        val newJournal = (recordString + RECORD_SEPARATOR + oldJournal).split(RECORD_SEPARATOR).filter { it.isNotBlank() }.take(25).joinToString(RECORD_SEPARATOR)
+        prefs.edit()
+            .putString(LAST_RECORD, recordString)
+            .putString(JOURNAL, newJournal)
+            .putString(LAST_RAW, raw)
+            .putLong(LAST_TIME, now)
+            .apply()
+    }
+
+    private fun extractNotificationText(notification: Notification): String {
+        val e = notification.extras
+        val parts = mutableListOf<String>()
+        e.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.let { parts.add(it) }
+        e.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.let { parts.add(it) }
+        e.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.let { parts.add(it) }
+        e.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.forEach { parts.add(it.toString()) }
+        return parts.map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(". ")
+    }
+
+    private fun encode(value: String): String = value.replace(FIELD_SEPARATOR, " ").replace(RECORD_SEPARATOR, " ").replace("\n", " ").trim()
+    private fun makeRecordString(record: NotificationRecord): String = listOf(record.time, record.packageName, record.message, record.label, record.risk.toString(), record.decision, record.reasons).joinToString(FIELD_SEPARATOR) { encode(it) }
+}
+
+data class NotificationRecord(
+    val time: String,
+    val packageName: String,
+    val message: String,
+    val label: String,
+    val risk: Int,
+    val decision: String,
+    val reasons: String
+)
+
+data class MlResult(val label: String, val risk: Int, val decision: String, val reasons: String)
+
+class SmsMlClassifier(private val context: Context) {
+    private var interpreter: Interpreter? = null
+    private var error: String = ""
+
+    init {
+        try {
+            interpreter = Interpreter(loadModel())
+        } catch (e: Exception) {
+            error = e.message ?: "ошибка загрузки модели"
+            interpreter = null
+        }
+    }
+
+    fun ready(): Boolean = interpreter != null
+    fun errorText(): String = error
+
+    fun classify(text: String, packageName: String, repeated: Boolean): MlResult {
+        val features = extractFeatures(text, packageName, repeated)
+        val input = arrayOf(features)
+        val output = Array(1) { FloatArray(5) }
+        val model = interpreter ?: return MlResult("Ошибка модели", 100, "Проверить модель", "локальная TFLite-модель не загружена")
+        model.run(input, output)
+
+        val probabilities = softmax(output[0])
+        val modelIndex = probabilities.indices.maxBy { probabilities[it] }
+        val finalIndex = postprocessClass(modelIndex, features)
+        val risk = calculateRisk(finalIndex, probabilities[finalIndex], features)
+        return MlResult(labels[finalIndex], risk, decisionFor(finalIndex, risk), reasonsFor(features, text))
+    }
+
+    private fun loadModel(): ByteBuffer {
+        val fileDescriptor = context.assets.openFd(MODEL_FILE)
+        FileInputStream(fileDescriptor.fileDescriptor).use { input ->
+            val channel = input.channel
+            return channel.map(FileChannel.MapMode.READ_ONLY, fileDescriptor.startOffset, fileDescriptor.declaredLength)
+        }
+    }
+
+    private fun softmax(values: FloatArray): FloatArray {
+        val maxValue = values.maxOrNull() ?: 0f
+        val expValues = values.map { exp((it - maxValue).toDouble()).toFloat() }
+        val sum = expValues.sum().coerceAtLeast(0.0001f)
+        return expValues.map { it / sum }.toFloatArray()
+    }
+
+    private fun extractFeatures(source: String, packageName: String, repeated: Boolean): FloatArray {
+        val text = source.lowercase(Locale.getDefault()).replace('ё', 'е')
+        val letters = text.filter { it.isLetter() }
+        val upperLetters = source.filter { it.isLetter() && it.isUpperCase() }
+        val capsRatio = if (letters.isEmpty()) 0f else (upperLetters.length.toFloat() / letters.length.toFloat()).coerceIn(0f, 1f)
+        val digits = text.count { it.isDigit() }
+        val lengthScore = (text.length / 220f).coerceIn(0f, 1f)
+        val digitRatio = if (text.isEmpty()) 0f else (digits.toFloat() / text.length.toFloat()).coerceIn(0f, 1f)
+        val unknownSender = if (packageName.contains("sms", true) || packageName.contains("messaging", true) || packageName.contains("smstestsender", true)) 0f else 0.2f
+        return floatArrayOf(
+            if (text.hasAny("http", "https", "www.", ".ru", ".com", "t.me", "bit.ly", "clck", "ссылка", "link")) 1f else 0f,
+            if (Regex("(\\+?7|8)[\\s-]?\\(?\\d{3}\\)?[\\s-]?\\d{3}[\\s-]?\\d{2}[\\s-]?\\d{2}").containsMatchIn(text)) 1f else 0f,
+            if (text.hasAny("руб", "₽", "деньги", "баланс", "выигрыш", "приз", "бонус", "скидка", "кредит", "займ", "подарок", "акция")) 1f else 0f,
+            if (text.hasAny("банк", "сбер", "тинькофф", "альфа", "втб", "карта", "счет", "операция", "перевод", "оплата")) 1f else 0f,
+            if (text.hasAny("код", "пароль", "otp", "sms", "подтверждения") || Regex("\\b\\d{4,8}\\b").containsMatchIn(text)) 1f else 0f,
+            if (text.hasAny("срочно", "немедленно", "сейчас", "последний шанс", "иначе", "заблокирован", "подтвердите", "обновите", "закрыт", "удален")) 1f else 0f,
+            if (text.hasAny("вы выиграли", "поздравляем", "подарок", "акция", "розыгрыш", "заберите", "получите бонус", "получите деньги", "победитель")) 1f else 0f,
+            if (text.hasAny("перейдите", "подтвердите данные", "введите пароль", "восстановить доступ", "аккаунт заблокирован", "служба безопасности", "верификация", "укажите sms-код", "данные карты")) 1f else 0f,
+            if (text.hasAny("угрож", "найду", "расправ", "убью", "взорву", "сломаю", "пострадаешь", "шантаж", "последствия", "адрес")) 1f else 0f,
+            if (text.hasAny("идиот", "дурак", "тупой", "лох", "мраз", "дебил", "урод", "скот", "ненавижу", "плохой", "отстой")) 1f else 0f,
+            capsRatio,
+            (source.count { it == '!' } / 5f).coerceIn(0f, 1f),
+            lengthScore,
+            digitRatio,
+            unknownSender,
+            if (repeated) 1f else 0f
+        )
+    }
+
+    private fun postprocessClass(modelIndex: Int, features: FloatArray): Int {
+        val link = features[0] > 0f
+        val money = features[2] > 0f
+        val bank = features[3] > 0f
+        val code = features[4] > 0f
+        val urgent = features[5] > 0f
+        val prize = features[6] > 0f
+        val phishing = features[7] > 0f
+        val threat = features[8] > 0f
+        val insult = features[9] > 0f
+        val repeated = features[15] > 0f
+
+        return when {
+            threat -> 4
+            phishing && (link || bank || code || urgent) -> 3
+            link && urgent && (bank || code) -> 3
+            link && (prize || money) -> 2
+            prize || (money && urgent && !bank) -> 2
+            bank && code && !link && !phishing -> 1
+            insult && !link -> max(modelIndex, 2)
+            repeated && modelIndex == 0 -> 2
+            cleanText(features) -> 0
+            else -> modelIndex
+        }
+    }
+
+    private fun calculateRisk(index: Int, probability: Float, features: FloatArray): Int {
+        val suspicious = suspiciousScore(features)
+        if (cleanText(features)) return (3 + suspicious * 6f).roundToInt().coerceIn(2, 9)
+        val risk = when (index) {
+            0 -> 4 + suspicious * 16f
+            1 -> 14 + probability * 16f + suspicious * 10f
+            2 -> 55 + probability * 22f + suspicious * 10f
+            3 -> 72 + probability * 17f + suspicious * 10f
+            else -> 78 + probability * 16f + suspicious * 8f
+        }
+        return risk.roundToInt().coerceIn(2, 98)
+    }
+
+    private fun cleanText(features: FloatArray): Boolean {
+        val criticalIndexes = listOf(0, 2, 3, 4, 5, 6, 7, 8, 9, 15)
+        val critical = criticalIndexes.count { index -> features[index] > 0f }
+        return critical == 0 && features[10] < 0.45f && features[11] < 0.2f && features[13] < 0.18f
+    }
+
+    private fun suspiciousScore(features: FloatArray): Float {
+        val weighted = features[0] * 0.15f + features[2] * 0.10f + features[3] * 0.06f + features[4] * 0.06f +
+            features[5] * 0.12f + features[6] * 0.16f + features[7] * 0.22f + features[8] * 0.28f +
+            features[9] * 0.16f + features[10] * 0.08f + features[11] * 0.08f + features[15] * 0.10f
+        return weighted.coerceIn(0f, 1f)
+    }
+
+    private fun String.hasAny(vararg words: String): Boolean = words.any { contains(it, ignoreCase = true) }
+
+    private fun decisionFor(index: Int, risk: Int): String = when (index) {
+        0 -> if (risk < 15) "Разрешить" else "Разрешить, но оставить в журнале"
+        1 -> "Не блокировать: похоже на банковский код или операцию"
+        2 -> "Скрыть как спам"
+        3 -> "Скрыть и не переходить по ссылкам"
+        else -> "Заблокировать и отправить на ручную проверку"
+    }
+
+    private fun reasonsFor(features: FloatArray, text: String): String {
+        val reasons = mutableListOf<String>()
+        if (cleanText(features)) reasons.add("обычное информационное сообщение без опасных признаков")
+        if (features[0] > 0f) reasons.add("есть ссылка")
+        if (features[3] > 0f) reasons.add("банковские слова")
+        if (features[4] > 0f) reasons.add("код или длинное число")
+        if (features[5] > 0f) reasons.add("давление срочностью")
+        if (features[6] > 0f) reasons.add("обещание выигрыша или бонуса")
+        if (features[7] > 0f) reasons.add("фишинговая формулировка")
+        if (features[8] > 0f) reasons.add("угроза или шантаж")
+        if (features[9] > 0f) reasons.add("оскорбительная тональность")
+        if (features[10] > 0.45f) reasons.add("много заглавных букв")
+        if (features[11] > 0.2f) reasons.add("много восклицательных знаков")
+        if (features[15] > 0f) reasons.add("похожее уведомление уже приходило недавно")
+        if (reasons.isEmpty()) reasons.add("опасных признаков не найдено")
+        return reasons.joinToString(", ")
+    }
+}
